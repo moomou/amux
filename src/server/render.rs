@@ -901,6 +901,16 @@ pub fn tree_list_height(body_h: usize, items_len: usize, preview: bool) -> usize
     items_len.clamp(1, (body_h * 2 / 5).max(3))
 }
 
+/// Single-character hexadecimal shortcut (`0`-`9`, `a`-`f`) for the first 16 tree items.
+pub fn tree_shortcut(idx: usize) -> Option<char> {
+    (idx < 16).then(|| char::from_digit(idx as u32, 16).unwrap())
+}
+
+/// Map a hexadecimal shortcut key (`0`-`9`, `a`-`f`, `A`-`F`) back to a 0-based tree index.
+pub fn tree_shortcut_index(c: char) -> Option<usize> {
+    c.to_digit(16).map(|n| n as usize)
+}
+
 fn draw_window_preview(srv: &Server, cv: &mut Canvas, wid: u32, area: Rect) {
     if area.w == 0 || area.h == 0 {
         return;
@@ -932,7 +942,7 @@ fn draw_tree(srv: &Server, cv: &mut Canvas, area: Rect, cur_sid: Option<u32>, se
         let fy = y0 + h - 1;
         let foot = Style { fg: color_idx(250), bg: color_idx(236) };
         cv.fill(x0, fy, x0 + w, foot);
-        cv.text(x0, fy, " enter/1-9:jump  j/k:move  l/h/space:windows  v:preview  x:kill  q:cancel ", foot, x0 + w);
+        cv.text(x0, fy, " enter/0-9,a-f:jump  j/k:move  l/h/space:windows  v:preview  x:kill  q:cancel ", foot, x0 + w);
     }
     let body_h = if has_foot { h - 2 } else { h.saturating_sub(1) };
     if items.is_empty() || body_h == 0 {
@@ -954,7 +964,10 @@ fn draw_tree(srv: &Server, cv: &mut Canvas, area: Rect, cur_sid: Option<u32>, se
             Style { fg: color_idx(250), bg }
         };
         cv.fill(x0, y, x0 + w, Style { fg: 0, bg });
-        let num = if i < 9 { format!("{} ", i + 1) } else { "  ".into() };
+        let num = match tree_shortcut(i) {
+            Some(c) => format!("{} ", c),
+            None => "  ".into(),
+        };
         let x = cv.text(x0 + 1, y, &num, num_st, x0 + w);
         cv.text(x, y, &it.label, txt_st, x0 + w);
     }

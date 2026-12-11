@@ -1350,3 +1350,60 @@ printf "${osc}1337;FileEnd${st}\n"
     e.ok(&["detach-client"]);
     let _ = unsafe { libc::waitpid(cpid2 as i32, std::ptr::null_mut(), 0) };
 }
+
+#[test]
+fn choose_tree_hex_shortcuts_cover_sixteen_sessions() {
+    if !tmux_ok() {
+        eprintln!("tmux not found; skipping");
+        return;
+    }
+    let e = Env::new("hextree", None);
+    e.ok(&["new", "-d", "-s", "s00", "sleep 60"]);
+    e.ok(&["new", "-d", "-s", "s01", "sleep 60"]);
+    let ui = Outer::start(&e, "s01");
+
+    // With only 2 sessions, an out-of-range hex shortcut (`f`) leaves `choose-tree` open,
+    // while `0` jumps straight to the first session (`s00`).
+    ui.keys(&["C-b", "s"]);
+    assert!(
+        e.until(5.0, || ui.screen().contains("enter/0-9,a-f:jump") && ui.screen().contains("0 ▸ s00:") && ui.screen().contains("1 ▸ s01:")),
+        "{}",
+        ui.screen()
+    );
+    ui.keys(&["f"]);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(ui.screen().contains("choose-tree"), "out-of-range hex key should keep choose-tree open:\n{}", ui.screen());
+    ui.keys(&["0"]);
+    assert!(e.until(5.0, || !ui.screen().contains("choose-tree") && ui.screen().contains("[s00]")), "{}", ui.screen());
+
+    // Create 15 more sessions (17 total: s00..s16) and verify 0-9, a-f shortcuts and no shortcut on s16.
+    for i in 2..17 {
+        e.ok(&["new", "-d", "-s", &format!("s{:02}", i), "sleep 60"]);
+    }
+    ui.keys(&["C-b", "s"]);
+    assert!(e.until(5.0, || ui.screen().contains("choose-tree")), "{}", ui.screen());
+    // Toggle preview off so all 17 sessions fit on the 40-row screen at once.
+    ui.keys(&["v"]);
+    assert!(
+        e.until(5.0, || {
+            let s = ui.screen();
+            s.contains("0 ▸ s00:") && s.contains("9 ▸ s09:") && s.contains("a ▸ s10:") && s.contains("f ▸ s15:") && s.contains("   ▸ s16:")
+        }),
+        "{}",
+        ui.screen()
+    );
+
+    // Jump to session 10 via `a`, session 15 via `f`, and back to session 0 via `0`.
+    ui.keys(&["a"]);
+    assert!(e.until(5.0, || !ui.screen().contains("choose-tree") && ui.screen().contains("[s10]")), "{}", ui.screen());
+
+    ui.keys(&["C-b", "s"]);
+    assert!(e.until(5.0, || ui.screen().contains("choose-tree")), "{}", ui.screen());
+    ui.keys(&["f"]);
+    assert!(e.until(5.0, || !ui.screen().contains("choose-tree") && ui.screen().contains("[s15]")), "{}", ui.screen());
+
+    ui.keys(&["C-b", "s"]);
+    assert!(e.until(5.0, || ui.screen().contains("choose-tree")), "{}", ui.screen());
+    ui.keys(&["0"]);
+    assert!(e.until(5.0, || !ui.screen().contains("choose-tree") && ui.screen().contains("[s00]")), "{}", ui.screen());
+}

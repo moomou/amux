@@ -640,13 +640,14 @@ impl Server {
                             sel = next.iter().position(|x| x.session == it.session && x.window.is_none()).unwrap_or(0);
                         }
                     }
-                } else if let Code::Char(c @ '1'..='9') = k.code
+                } else if let Code::Char(c) = k.code
                     && k.mods == 0
+                    && let Some(idx) = super::render::tree_shortcut_index(c)
                 {
-                    if let Some(it) = items.get(c as usize - '1' as usize).cloned() {
+                    if let Some(it) = items.get(idx).cloned() {
                         self.choose_item(cid, &it);
+                        return;
                     }
-                    return;
                 } else if k.code == Code::Enter {
                     if let Some(it) = items.get(sel).cloned() {
                         self.choose_item(cid, &it);
