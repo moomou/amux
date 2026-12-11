@@ -377,6 +377,7 @@ fn unquote(s: &str) -> String {
 pub struct Args {
     pub flags: HashMap<char, Vec<String>>,
     pub pos: Vec<String>,
+    pub dashdash: bool,
 }
 
 impl Args {
@@ -384,10 +385,12 @@ impl Args {
     /// (`plugin new NAME -l sh`), the way people and agents tend to write them.
     pub fn parse_anywhere(args: &[String], spec: &str) -> Result<Args, String> {
         let (mut opts, mut pos) = (Vec::new(), Vec::new());
+        let mut had_dashdash = false;
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
             if a == "--" {
+                had_dashdash = true;
                 pos.extend(args[i + 1..].iter().cloned());
                 break;
             }
@@ -406,7 +409,9 @@ impl Args {
         }
         opts.push("--".into());
         opts.extend(pos);
-        Args::parse(&opts, spec)
+        let mut parsed = Args::parse(&opts, spec)?;
+        parsed.dashdash = had_dashdash;
+        Ok(parsed)
     }
 
     /// `spec` uses getopt syntax: letters, `:` after letters that take values.
@@ -423,6 +428,7 @@ impl Args {
         while i < argv.len() {
             let s = &argv[i];
             if s == "--" {
+                a.dashdash = true;
                 a.pos.extend(argv[i + 1..].iter().cloned());
                 break;
             }

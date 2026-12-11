@@ -232,6 +232,12 @@ fn parse_dir_flags(a: &Args) -> Option<Dir> {
     }
 }
 
+fn is_positional_session_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['/', ':', '.'])
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"' | '<' | '>' | '(' | ')' | '=' | '\\'))
+}
+
 const PRESETS: [&str; 5] = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
 
 impl Server {
@@ -857,7 +863,11 @@ impl Server {
         }
         match cmd {
             "new-session" => {
-                let a = args!("AdDEPXc:e:F:n:s:t:x:y:");
+                let mut a = args!("AdDEPXc:e:F:n:s:t:x:y:");
+                if a.get('s').is_none() && !a.dashdash && a.pos.len() == 1 && is_positional_session_name(&a.pos[0]) {
+                    let name = a.pos.remove(0);
+                    a.flags.entry('s').or_default().push(name);
+                }
                 if a.has('A') {
                     let existing = match a.get('s') {
                         Some(n) => self.find_session(cid, &format!("={}", n)).ok(),

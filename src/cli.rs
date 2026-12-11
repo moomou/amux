@@ -16,7 +16,7 @@ tmux commands, key bindings and ~/.tmux.conf.
 
 Common commands (tmux syntax works too):
   amux                          new session (same as `amux new`)
-  amux new -s NAME | attach -t NAME | ls | kill-session -t NAME
+  amux new [NAME] | attach [NAME] | ls | kill-session -t NAME
   amux agents [--json] [--watch]       list coding agents and what they are doing
   amux agents --kinds                  agent CLIs amux recognises (plugins can add more)
   amux status set STATE [MESSAGE]      report status from inside a pane (hooks)

@@ -11,6 +11,7 @@ working).
 cargo install --git https://github.com/moomou/amux
 
 amux                 # new session (reads ~/.tmux.conf)
+amux new [NAME]      # new named session (-s NAME also works)
 amux a [NAME]        # reattach (or switch if already inside amux)
 ```
 

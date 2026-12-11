@@ -1407,3 +1407,44 @@ fn choose_tree_hex_shortcuts_cover_sixteen_sessions() {
     ui.keys(&["0"]);
     assert!(e.until(5.0, || !ui.screen().contains("choose-tree") && ui.screen().contains("[s00]")), "{}", ui.screen());
 }
+
+#[test]
+fn new_session_accepts_positional_name_without_dash_s() {
+    let e = Env::new("posnew", None);
+
+    // `amux new -d dev` names the session `dev` and spawns the default shell (not running `dev`).
+    let out = e.ok(&["new", "-d", "-P", "dev"]);
+    assert_eq!(out.trim(), "dev:");
+    assert!(e.ok(&["ls"]).contains("dev:"));
+    e.ok(&["send-keys", "-t", "dev", "echo POS-NEW-OK", "Enter"]);
+    assert!(e.until(5.0, || e.capture("dev").contains("POS-NEW-OK")), "{}", e.capture("dev"));
+
+    // Duplicate positional name without `-A` fails just like `-s`; with `-A` it reuses `dev`.
+    let (code, _, err) = e.stderr(&["new", "-d", "dev"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("duplicate session: dev"), "{err}");
+    e.ok(&["new", "-d", "-A", "dev"]);
+    assert_eq!(e.ok(&["ls"]).lines().count(), 1);
+
+    // `amux new -d -A data` creates `data` when missing.
+    e.ok(&["new", "-d", "-A", "data"]);
+    assert!(e.ok(&["ls"]).contains("data:"));
+
+    // Single-word command after `--` stays a command rather than becoming a session name.
+    let out_dd_single = e.ok(&["new", "-d", "-P", "--", "cat"]);
+    assert_eq!(out_dd_single.trim(), "0:");
+    assert_eq!(e.display("0", "#{pane_start_command}"), "cat");
+
+    // Multi-word commands or shell strings stay commands in unnamed sessions.
+    let out_dd = e.ok(&["new", "-d", "-P", "sh", "-c", "echo DD-CMD; sleep 60"]);
+    assert_eq!(out_dd.trim(), "1:");
+    assert!(e.until(5.0, || e.capture("1").contains("DD-CMD")), "{}", e.capture("1"));
+
+    let out_cmd = e.ok(&["new", "-d", "-P", "echo INLINE-CMD; sleep 60"]);
+    assert_eq!(out_cmd.trim(), "2:");
+    assert!(e.until(5.0, || e.capture("2").contains("INLINE-CMD")), "{}", e.capture("2"));
+
+    // Explicit `-s` still runs a single-word command without confusion.
+    e.ok(&["new", "-d", "-s", "explicit", "/bin/sh", "-c", "echo EXPLICIT-OK; sleep 60"]);
+    assert!(e.until(5.0, || e.capture("explicit").contains("EXPLICIT-OK")), "{}", e.capture("explicit"));
+}
