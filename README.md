@@ -248,7 +248,8 @@ How it works:
   - key bindings;
   - event handlers (agent state changes, notifications, bells, exits, command
     completion, pane output, panes and clients coming and going);
-  - status-line text, dashboard annotations and agent statuses;
+  - status-line text, dashboard annotations, agent statuses and quick
+    navigation rows at the top of choose-tree;
   - agent definitions: how to recognise an agent CLI and read its screen.
 
   amux undoes all of these when the plugin stops, reloads or crashes, and
@@ -279,13 +280,23 @@ How it works:
 | `amux plugin trace NAME [-n N]` | Recent protocol messages between amux and the plugin |
 | `amux plugin new NAME [-l python\|sh]` | Create a working plugin from a template and load it |
 | `amux plugin reload [NAME…]` | Reload now; exit status 1 if one did not come up |
-| `amux plugin install PATH [-f]` / `remove NAME` | Copy a plugin in; move one out (kept under the state directory) |
+| `amux plugin install PATH\|URL [-n NAME] [-f]` / `remove NAME` | Install a plugin from a local path or HTTP(S) raw URL; move one out (kept under the state directory) |
 | `amux plugin enable NAME` / `disable NAME` | Persistent on/off |
 | `amux plugin emit EVENT [-t PANE] [KEY=VALUE…]` | Send a test event to subscribed plugins |
 | `amux plugin dir` / `guide` | Print the plugin directory / the plugin guide |
 
-Example plugins (install with `amux plugin install examples/plugins/NAME.py`):
-`worktree.py`, `broadcast.py` and `stuck.py` (section 4).
+Example plugins (install from a local checkout with
+`amux plugin install examples/plugins/NAME.py`, or directly from GitHub with
+`amux plugin install https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/NAME.py`):
+`worktree.py`, `broadcast.py`, `stuck.py`, `recent-panes.py` and
+`copilot-session.py` (section 4).
+The recent-panes plugin keeps the normal session/window hierarchy and adds an
+MRU pane section above it; press `prefix R`, then Enter or `0` for the newest
+prior pane.
+The Copilot session plugin installs a namespaced `sessionStart` hook, remembers
+the exact session ID for each pane, and shows it after amux restores from a
+crash. Turn it off or back on with `amux plugin disable copilot-session` and
+`amux plugin enable copilot-session`.
 
 ## 6. tmux compatibility
 

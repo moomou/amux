@@ -7,8 +7,8 @@ restart. Save it again and it hot-reloads.
 
 Everything a plugin registers is an *effect owned by the plugin*: commands, key
 bindings, event subscriptions, status-line text, agent-dashboard annotations,
-agent statuses and agent definitions. amux undoes all of it when the plugin
-stops, reloads or crashes.
+agent statuses, quick-navigation rows and agent definitions. amux undoes all
+of it when the plugin stops, reloads or crashes.
 A plugin runs as a separate process, so a crashing plugin never takes amux or
 your panes down.
 
@@ -45,6 +45,13 @@ Rules of thumb:
 - Commands must answer within 15 seconds. Do slow work in `@amux.every` timers.
 - Never put secrets in plugin output or logs.
 
+Bundled examples live in `examples/plugins/`. `recent-panes.py` adds
+most-recently-used pane rows to the top of choose-tree and binds `prefix R` to
+open them. `copilot-session.py` installs a namespaced Copilot `sessionStart`
+hook, records the exact active session ID per amux pane, and shows the previous
+ID after a crash restore. Like every plugin, they can be turned off and on with
+`amux plugin disable NAME` and `amux plugin enable NAME`.
+
 ## Files and environment
 
 - **Directory.** `$AMUX_PLUGIN_DIR`, else `$XDG_CONFIG_HOME/amux/plugins` (by
@@ -54,9 +61,11 @@ Rules of thumb:
   A directory `name/` also works if it contains `main.*`, `plugin.*`, `index.*`
   or an executable `run`. Hidden files, editor backups and `*.md`/`*.json`/`*.txt`
   files are ignored.
-- **Install and remove.** `amux plugin install PATH` copies a plugin file or
-  directory into the plugin directory and loads it. `amux plugin remove NAME`
-  moves it to amux's state directory.
+- **Install and remove.** `amux plugin install PATH|URL [-n NAME] [-f]` copies
+  a local plugin file/directory or downloads a raw HTTP(S) URL (including GitHub
+  raw and `/blob/` links) into the plugin directory and loads it. Use `-n NAME`
+  to choose the installed filename/name and `-f` to replace an existing plugin.
+  `amux plugin remove NAME` moves it to amux's state directory.
 - **Turning off.** `amux plugin disable NAME` and `amux plugin enable NAME` are
   persistent. `set -g plugins off` turns the whole system off.
 - **Process environment.** A plugin runs in its own directory and gets:
@@ -141,6 +150,7 @@ amux.main()                               # last line: serve requests forever
 | `agents()` | Agents as objects (`pane`, `agent`, `state`, `summary`, `topic`, `cwd`, `session`, `window`) |
 | `status(text)` | Text in the status line (tmux `#[fg=red]` styles allowed); `""` clears |
 | `annotate(pane, text)` | Short tag on an agent in the dashboard and `amux agents`; `""` clears |
+| `navigation(items)` | Replace this plugin's quick-navigation rows at the top of choose-tree; each item has `pane` and `label` |
 | `notify(message, pane=None)` | Desktop notification, plus a message on attached clients |
 | `log(...)` | Write to the plugin log. `print()` goes there too, because stdout is the protocol. |
 | `name`, `data_dir`, `AmuxError` | Plugin name, private data directory, error type |
@@ -165,6 +175,7 @@ details:
 | `command-done` | A shell command finishes (OSC 133 prompt marks) | `code` |
 | `output` | A pane's screen changes, at most 4 times a second per pane | `lines`: last 5 non-empty lines |
 | `pane-new`, `pane-closed` | A pane is created or destroyed | |
+| `pane-selected` | An attached client switches to or reveals a pane | |
 | `client-attached`, `client-detached` | A terminal attaches or leaves | `client`, `session` |
 
 To test a handler, run `amux plugin emit agent-state -t %3 state=waiting`.
@@ -208,6 +219,7 @@ amux.agent("kiro",
 - `capture-pane -p -t %3` (add `-S -` for all history): read a pane.
 - `agents --json`, `list-panes -a -F '#{pane_id} #{pane_current_path}'`: inspect
   agents and panes.
+- `choose-tree -s -I 0`: open the normal session tree focused on its first row.
 - `status set -t %3 waiting 'reason'`: set an agent's state. Undone when the
   plugin unloads.
 - `set -g @name value`: store a value, then use `#{@name}` in formats.
@@ -228,6 +240,7 @@ Plugin to amux (requests have an `id` and get a reply; notifications have none):
 {"id":2,"method":"run","params":{"command":"display-message -p '#{session_name}'","pane":"%3"}}
    -> {"jsonrpc":"2.0","id":2,"result":{"stdout":"main\n","stderr":"","code":0}}   ("argv":[...] also works)
 {"method":"status","params":{"text":"..."}}           {"method":"annotate","params":{"pane":"%3","text":"..."}}
+{"method":"navigation","params":{"items":[{"pane":"%3","label":"recent project"}]}}
 {"method":"notify","params":{"message":"..."}}        {"method":"log","params":{"message":"..."}}
 ```
 

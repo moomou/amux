@@ -1,5 +1,6 @@
 //! End-to-end tests: real server, keepers and CLI in isolated directories.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ impl Env {
         c.env("AMUX_RUNTIME_DIR", self.dir.join("run"))
             .env("AMUX_STATE_DIR", self.dir.join("state"))
             .env("AMUX_PLUGIN_DIR", self.dir.join("plugins"))
+            .env("COPILOT_HOME", self.dir.join("copilot"))
             .env_remove("AMUX_PANE")
             .env_remove("TMUX")
             .env("SHELL", "/bin/sh")
@@ -521,6 +523,164 @@ amux.main()
 }
 
 #[test]
+fn copilot_session_plugin_reports_previous_id_after_server_crash() {
+    let e = Env::new("cs", None);
+    let copilot = e.dir.join("bin/copilot");
+    std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
+    std::fs::write(&copilot, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&copilot, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    e.ok(&["new", "-d", "-s", "c", copilot.to_str().unwrap()]);
+    assert!(e.until(5.0, || e.display("c", "#{pane_agent}") == "copilot"), "Copilot pane was not detected");
+    let pane = e.display("c", "#{pane_id}");
+
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/copilot-session.py");
+    assert!(e.ok(&["plugin", "install", plugin.to_str().unwrap()]).contains("copilot-session: running"));
+    let hooks = e.dir.join("copilot/hooks");
+    let helper = hooks.join("amux-copilot-session.py");
+    let hook = hooks.join("amux-copilot-session.json");
+    assert!(helper.exists() && hook.exists());
+    assert!(std::fs::read_to_string(&hook).unwrap().contains("\"sessionStart\""));
+
+    let session_id = "12345678-1234-1234-1234-123456789abc";
+    let socket = e.dir.join("run").join(&e.name).join("server.sock");
+    let path = format!("{}:{}", Path::new(bin()).parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
+    let mut child = Command::new("python3")
+        .arg(&helper)
+        .env("AMUX_RUNTIME_DIR", e.dir.join("run"))
+        .env("AMUX_STATE_DIR", e.dir.join("state"))
+        .env("AMUX_PLUGIN_DIR", e.dir.join("plugins"))
+        .env("AMUX_SERVER", &e.name)
+        .env("AMUX_PANE", &pane)
+        .env("AMUX", format!("{},0,0", socket.display()))
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!(r#"{{"sessionId":"{session_id}","cwd":"/tmp"}}"#).as_bytes()).unwrap();
+    let hook_output = child.wait_with_output().unwrap();
+    assert!(hook_output.status.success());
+    assert_eq!(String::from_utf8_lossy(&hook_output.stdout).trim(), "{}");
+    assert!(e.until(5.0, || e.ok(&["copilot-session", &pane]).contains(session_id)), "session ID was not recorded");
+    assert!(e.ok(&["plugin", "reload", "copilot-session"]).contains("copilot-session: running"));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!e.ok(&["show-messages"]).contains("recovered Copilot pane"), "plugin reload looked like a server recovery");
+
+    let server: i32 = e.display("c", "#{pid}").parse().unwrap();
+    unsafe {
+        libc::kill(server, libc::SIGKILL);
+    }
+    assert!(
+        e.until(10.0, || {
+            e.try_out(&["show-messages"]).is_some_and(|messages| messages.contains("recovered Copilot pane") && messages.contains(session_id))
+        }),
+        "previous Copilot session ID was not announced after recovery"
+    );
+
+    e.ok(&["plugin", "disable", "copilot-session"]);
+    assert!(e.until(5.0, || e.ok(&["plugin", "show", "copilot-session"]).contains("disabled")));
+    assert!(hook.exists(), "the harmless hook should remain available for re-enable");
+    e.ok(&["plugin", "enable", "copilot-session"]);
+    assert!(e.until(5.0, || e.ok(&["plugin", "show", "copilot-session"]).contains("running")));
+}
+
+#[test]
+fn plugins_install_from_http_url() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicUsize::new(1));
+    let stop_srv = stop.clone();
+    let ver_srv = ver.clone();
+    let srv = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let clean = path.split('?').next().unwrap_or(path);
+            let reply = match clean {
+                "/remote-hi.py" => {
+                    let v = ver_srv.load(Ordering::Relaxed);
+                    let body = format!(
+                        "#!/usr/bin/env python3\nimport amux_plugin as amux\n@amux.command('remote-hi')\ndef hi(ctx, *a):\n    return 'remote-v{v}'\namux.main()\n"
+                    );
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                }
+                "/go" => "HTTP/1.1 302 Found\r\nLocation: /raw/redir.py\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                "/raw/redir.py" => {
+                    let body = "#!/usr/bin/env python3\nimport amux_plugin as amux\n@amux.command('redir-cmd')\ndef r(ctx, *a):\n    return 'from-redir'\namux.main()\n";
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                }
+                "/raw/42" => {
+                    let body = "#!/usr/bin/env python3\nimport amux_plugin as amux\n@amux.command('custom-cmd')\ndef c(ctx, *a):\n    return 'from-custom'\namux.main()\n";
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                }
+                "/html.py" => {
+                    let body = "<!DOCTYPE html><html><body>not raw</body></html>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                }
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".into(),
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let e = Env::new("url", None);
+    e.ok(&["new", "-d", "-s", "u"]);
+    let base = format!("http://{addr}");
+
+    // 1. Install raw plugin URL with query string and fragment.
+    let url = format!("{base}/remote-hi.py?ref=main#L1");
+    let out = e.ok(&["plugin", "install", &url]);
+    assert!(out.contains("remote-hi: running"), "{out}");
+    assert_eq!(e.ok(&["remote-hi"]).trim(), "remote-v1");
+
+    // 2. Re-installing without -f is rejected; -f replaces and reloads cleanly.
+    let (code, _, err) = e.stderr(&["plugin", "install", &url]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("already installed"), "{err}");
+    ver.store(2, Ordering::Relaxed);
+    let out = e.ok(&["plugin", "install", &url, "-f"]);
+    assert!(out.contains("remote-hi: running"), "{out}");
+    assert_eq!(e.ok(&["remote-hi"]).trim(), "remote-v2");
+
+    // 3. HTTP redirects infer the target filename.
+    let out = e.ok(&["plugin", "install", &format!("{base}/go")]);
+    assert!(out.contains("redir: running"), "{out}");
+    assert_eq!(e.ok(&["redir-cmd"]).trim(), "from-redir");
+
+    // 4. Extensionless / opaque URLs work with -n NAME.
+    let out = e.ok(&["plugin", "install", &format!("{base}/raw/42"), "-n", "custom.py"]);
+    assert!(out.contains("custom: running"), "{out}");
+    assert_eq!(e.ok(&["custom-cmd"]).trim(), "from-custom");
+
+    // 5. Failed downloads (404 or HTML page) fail cleanly and preserve existing plugins even with -f.
+    let (code, _, err) = e.stderr(&["plugin", "install", &format!("{base}/missing.py"), "-n", "remote-hi.py", "-f"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("download failed"), "{err}");
+    let (code, _, err) = e.stderr(&["plugin", "install", &format!("{base}/html.py"), "-n", "remote-hi.py", "-f"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("HTML"), "{err}");
+    assert_eq!(e.ok(&["remote-hi"]).trim(), "remote-v2");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    let _ = srv.join();
+}
+
+#[test]
 fn plugins_are_contained_and_survive_server_crashes() {
     let e = Env::new("pluginsafe", None);
     e.ok(&["new", "-d", "-s", "s"]);
@@ -744,6 +904,60 @@ fn plugin_view_shows_state_logs_and_trace() {
     );
     ui.keys(&["q"]);
     assert!(e.until(3.0, || !ui.screen().contains("PLUGINS")), "{}", ui.screen());
+}
+
+#[test]
+fn recent_panes_plugin_adds_mru_rows_and_hotkey_navigation() {
+    if !tmux_ok() {
+        eprintln!("tmux not found; skipping");
+        return;
+    }
+    let e = Env::new("recent", None);
+    e.ok(&["new", "-d", "-s", "r", "sleep 1000"]);
+    for _ in 0..6 {
+        e.ok(&["new-window", "-d", "-t", "r", "sleep 1000"]);
+    }
+    let panes: Vec<String> = e.ok(&["list-panes", "-s", "-t", "r", "-F", "#{pane_id}"]).lines().map(str::to_string).collect();
+    assert_eq!(panes.len(), 7);
+    let ui = Outer::start(&e, "r");
+
+    let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/recent-panes.py");
+    assert!(e.ok(&["plugin", "install", plugin.to_str().unwrap()]).contains("recent-panes: running"));
+    e.ok(&["set-option", "-g", "@recent-panes-limit", "99"]);
+    for pane in &panes {
+        e.ok(&["select-window", "-t", pane]);
+    }
+    assert!(e.until(5.0, || {
+        let show = e.ok(&["plugin", "show", "recent-panes"]);
+        show.contains("pane-selected")
+            && panes[1..6].iter().all(|pane| show.contains(&format!("navigate  {}:", pane)))
+            && !show.contains(&format!("navigate  {}:", panes[0]))
+    }));
+
+    ui.keys(&["C-b", "R"]);
+    assert!(
+        e.until(5.0, || {
+            let screen = ui.screen();
+            let newest = screen.find(&panes[5]);
+            let older = screen.find(&panes[4]);
+            screen.contains("choose-tree · 5 quick") && screen.contains("▸ r:") && newest.is_some() && older.is_some() && newest < older
+        }),
+        "{}",
+        ui.screen()
+    );
+    ui.keys(&["Enter"]);
+    assert!(e.until(5.0, || e.display("r", "#{pane_id}") == panes[5]));
+
+    ui.keys(&["C-b", "R"]);
+    assert!(e.until(5.0, || ui.screen().contains(&panes[6])), "{}", ui.screen());
+    ui.keys(&["0"]);
+    assert!(e.until(5.0, || e.display("r", "#{pane_id}") == panes[6]));
+
+    e.ok(&["plugin", "disable", "recent-panes"]);
+    assert!(e.until(5.0, || e.ok(&["plugin", "show", "recent-panes"]).contains("disabled")));
+    assert!(!e.ok(&["list-keys", "-T", "prefix"]).contains("recent-panes"));
+    ui.keys(&["C-b", "s"]);
+    assert!(e.until(5.0, || ui.screen().contains("choose-tree") && !ui.screen().contains(" quick")), "{}", ui.screen());
 }
 
 /// A private tmux server for migration tests. Never the user's: its socket

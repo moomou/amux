@@ -839,6 +839,11 @@ fn draw_plugins(srv: &Server, cv: &mut Canvas, area: Rect, v: &plugins::View) {
 /// Visible tree rows for `choose-tree`, built live from current sessions and windows.
 pub fn tree_items(srv: &Server, cur_sid: Option<u32>, expanded: &std::collections::HashSet<u32>) -> Vec<super::TreeItem> {
     let mut items = Vec::new();
+    for n in srv.plugins.navigation() {
+        let Some(wid) = srv.window_of_pane(n.pane) else { continue };
+        let Some(sid) = srv.session_of_window(wid) else { continue };
+        items.push(super::TreeItem { label: format!("↶ {}", n.label), session: sid, window: Some(wid), pane: Some(n.pane) });
+    }
     for s in &srv.sessions {
         let open = expanded.contains(&s.id);
         let arrow = if open { "▾" } else { "▸" };
@@ -861,7 +866,12 @@ pub fn tree_items(srv: &Server, cur_sid: Option<u32>, expanded: &std::collection
                 agents.push_str(&format!("  {}{}", st.icon(), n));
             }
         }
-        items.push(super::TreeItem { label: format!("{} {}: {} {}{}{}", arrow, s.name, s.windows.len(), wword, att, agents), session: s.id, window: None });
+        items.push(super::TreeItem {
+            label: format!("{} {}: {} {}{}{}", arrow, s.name, s.windows.len(), wword, att, agents),
+            session: s.id,
+            window: None,
+            pane: None,
+        });
         if open {
             let wn = s.windows.len();
             for (k, (idx, wid)) in s.windows.iter().enumerate() {
@@ -886,6 +896,7 @@ pub fn tree_items(srv: &Server, cur_sid: Option<u32>, expanded: &std::collection
                     label: format!("  {} {}: {}{}{}{}", branch, idx, srv.window_name(*wid), flag, panes, agent),
                     session: s.id,
                     window: Some(*wid),
+                    pane: None,
                 });
             }
         }
@@ -933,10 +944,12 @@ fn draw_tree(srv: &Server, cv: &mut Canvas, area: Rect, cur_sid: Option<u32>, se
         return;
     }
     let items = tree_items(srv, cur_sid, expanded);
+    let quick = items.iter().take_while(|it| it.pane.is_some()).count();
     let win_total: usize = srv.sessions.iter().map(|s| s.windows.len()).sum();
     let head = Style { fg: color_idx(15) | BOLD, bg: color_idx(236) };
     cv.fill(x0, y0, x0 + w, head);
-    cv.text(x0, y0, &format!(" choose-tree · {} sessions · {} windows ", srv.sessions.len(), win_total), head, x0 + w);
+    let quick_text = if quick == 0 { String::new() } else { format!(" · {} quick", quick) };
+    cv.text(x0, y0, &format!(" choose-tree{} · {} sessions · {} windows ", quick_text, srv.sessions.len(), win_total), head, x0 + w);
     let has_foot = h >= 4;
     if has_foot {
         let fy = y0 + h - 1;
@@ -987,6 +1000,13 @@ fn draw_tree(srv: &Server, cv: &mut Canvas, area: Rect, cur_sid: Option<u32>, se
         cv.set(x, py, Cell::with_style('─' as u32, border));
     }
     let sname = sess.map(|s| s.name.as_str()).unwrap_or("?");
+    if let Some(pid) = it.pane
+        && let Some(p) = srv.panes.get(&pid)
+    {
+        cv.text(x0 + 1, py, &format!(" preview %{} [{}] {} ", pid, sname, short_path(&p.meta.cwd)), Style { fg: color_idx(252) | BOLD, bg: 0 }, x0 + w);
+        draw_mirror_tail(&p.mirror, cv, x0, py + 1, w, fy_end - py - 1);
+        return;
+    }
     let cwd = srv.windows.get(&wid).and_then(|win| srv.panes.get(&win.active)).map(|p| short_path(&p.meta.cwd)).unwrap_or_default();
     let mut x = cv.text(x0 + 1, py, &format!(" preview [{}] ", sname), Style { fg: color_idx(252) | BOLD, bg: 0 }, x0 + w);
     match (it.window, sess) {

@@ -169,6 +169,17 @@ def annotate(pane, text):
     _notify("annotate", {"pane": pane, "text": str(text)})
 
 
+def navigation(items):
+    """Show quick-navigation pane rows before the normal choose-tree hierarchy.
+
+    Each item is {"pane": "%3", "label": "project · command"}. Replaces this
+    plugin's previous rows; [] clears them. Rows disappear when the plugin
+    unloads.
+    """
+    rows = [{"pane": str(item["pane"]), "label": str(item["label"])} for item in items]
+    _notify("navigation", {"items": rows})
+
+
 def notify(message, pane=None):
     """Desktop notification plus a message on attached clients."""
     params = {"message": str(message)}

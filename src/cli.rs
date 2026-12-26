@@ -26,6 +26,7 @@ Common commands (tmux syntax works too):
   amux events                          stream JSON events (agent state, bells, exits)
   amux plugin new NAME | list | show NAME | reload NAME | logs NAME
                                        extend amux live with hot-reloaded plugins
+  amux plugin install PATH|URL [-f]    install a plugin from a local path or HTTP(S) URL
   amux plugin view | trace NAME        debug plugins: live logs, protocol traces
   amux plugin guide                    how to write plugins (for people and agents)
   amux migrate [--apply]               move tmux sessions into amux (tmux is not changed)

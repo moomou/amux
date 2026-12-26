@@ -167,6 +167,7 @@ pub struct TreeItem {
     pub label: String,
     pub session: u32,
     pub window: Option<u32>,
+    pub pane: Option<u32>,
 }
 
 /// Optional start-up state for a new pane's keeper.
@@ -228,6 +229,10 @@ pub enum Wait {
     PluginLoad {
         ids: Vec<u32>,
         deadline: Instant,
+    },
+    /// `plugin install URL`: downloading the plugin before loading it.
+    PluginInstall {
+        job: u32,
     },
     /// Re-run `argv` once in-progress plugin (re)loads finish.
     PluginSettle {
@@ -1942,6 +1947,16 @@ impl Server {
     /// Stream a JSON event to `amux events` subscribers and plugins.
     pub fn emit_event(&mut self, kind: &str, pane: u32, detail: &str) {
         self.emit_event_with(kind, pane, detail, serde_json::Map::new());
+    }
+
+    /// Tell plugins that an attached client can now see `pane`.
+    pub fn emit_pane_selected(&mut self, pane: u32) {
+        let Some(wid) = self.window_of_pane(pane) else { return };
+        let Some(sid) = self.session_of_window(wid) else { return };
+        let visible = self.sessions.iter().any(|s| s.id == sid && s.active == wid) && self.clients.iter().any(|c| c.attached == Some(sid));
+        if visible {
+            self.emit_event("pane-selected", pane, "");
+        }
     }
 
     /// `emit_event` with event-specific fields for plugins.

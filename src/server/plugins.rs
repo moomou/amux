@@ -4,8 +4,9 @@
 //! runs it as a child process and talks JSON-RPC 2.0 over its stdin/stdout,
 //! one JSON object per line. Plugins add commands, key bindings, event
 //! handlers, status-line text, agent-dashboard annotations and agent statuses.
-//! Each of these is an effect owned by the plugin and unwound when it stops,
-//! reloads or crashes. Saving a plugin file reloads it (inotify, debounced).
+//! Plugins can also add quick-navigation rows to choose-tree. Each effect is
+//! owned by the plugin and unwound when it stops, reloads or crashes. Saving a
+//! plugin file reloads it (inotify, debounced).
 //! A plugin can crash or hang without affecting amux: all IO is non-blocking
 //! and every request has a deadline.
 
@@ -37,7 +38,7 @@ const TEMPLATE_SH: &str = include_str!("../../sdk/templates/plugin.sh");
 
 /// Events plugins can subscribe to ("*" means all of them except `output`).
 pub const EVENTS: &[&str] =
-    &["agent-state", "notify", "bell", "exit", "command-done", "output", "pane-new", "pane-closed", "client-attached", "client-detached"];
+    &["agent-state", "notify", "bell", "exit", "command-done", "output", "pane-new", "pane-closed", "pane-selected", "client-attached", "client-detached"];
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
 const READY_GRACE: Duration = Duration::from_millis(1500);
@@ -49,6 +50,10 @@ const SHUTDOWN_KILL: Duration = Duration::from_millis(400);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_INSTALL_BYTES: u64 = 16 << 20;
+const INSTALL_OUT_MAX: usize = 4096;
+const INSTALL_ERR_MAX: usize = 8192;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTPUT_INTERVAL: Duration = Duration::from_millis(250);
 const CRASH_WINDOW: Duration = Duration::from_secs(300);
@@ -132,6 +137,12 @@ pub struct KeyReg {
     pub label: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationReg {
+    pub pane: u32,
+    pub label: String,
+}
+
 /// Everything a plugin has added to amux (unwound when it stops).
 #[derive(Default)]
 pub struct Registry {
@@ -144,6 +155,8 @@ pub struct Registry {
     pub statuses: HashSet<u32>,
     /// Agent definitions (by name) this plugin registered.
     pub agents: Vec<String>,
+    /// Quick-navigation rows shown before the normal choose-tree hierarchy.
+    pub navigation: Vec<NavigationReg>,
 }
 
 pub struct Plugin {
@@ -227,8 +240,28 @@ impl Plugin {
         if !self.reg.agents.is_empty() {
             parts.push(format!("agents: {}", self.reg.agents.join(", ")));
         }
+        if !self.reg.navigation.is_empty() {
+            parts.push(format!("navigation: {}", self.reg.navigation.len()));
+        }
         parts.join(" · ")
     }
+}
+
+struct InstallJob {
+    id: u32,
+    cid: u32,
+    pid: u32,
+    orig_url: String,
+    fetch_url: String,
+    name_override: Option<String>,
+    force: bool,
+    tmp_path: PathBuf,
+    stdout: Option<OwnedFd>,
+    stderr: Option<OwnedFd>,
+    outbuf: Vec<u8>,
+    errbuf: Vec<u8>,
+    exit_status: Option<i32>,
+    deadline: Instant,
 }
 
 pub struct Host {
@@ -245,7 +278,9 @@ pub struct Host {
     watched: HashSet<PathBuf>,
     pub rescan_at: Option<Instant>,
     pub plugins: Vec<Plugin>,
+    installs: Vec<InstallJob>,
     next_id: u32,
+    next_install_id: u32,
     next_req: u64,
     disabled: BTreeSet<String>,
     output_last: HashMap<u32, Instant>,
@@ -280,7 +315,9 @@ impl Host {
             watched: HashSet::new(),
             rescan_at: None,
             plugins: Vec::new(),
+            installs: Vec::new(),
             next_id: 1,
+            next_install_id: 1,
             next_req: 1,
             disabled: BTreeSet::new(),
             output_last: HashMap::new(),
@@ -336,6 +373,11 @@ impl Host {
         self.plugins.iter().filter_map(|p| p.reg.annotations.get(&pane).map(|t| (p.name.as_str(), t.as_str()))).collect()
     }
 
+    /// Quick-navigation rows from running plugins, in plugin and row order.
+    pub fn navigation(&self) -> Vec<&NavigationReg> {
+        self.plugins.iter().filter(|p| p.state == PState::Running).flat_map(|p| p.reg.navigation.iter()).collect()
+    }
+
     /// Commands provided by running plugins: (command, help, plugin).
     pub fn commands(&self) -> Vec<(String, String, String)> {
         let mut v = Vec::new();
@@ -364,6 +406,9 @@ impl Host {
         }
         for pane in &self.output_pending {
             d = util::earliest(d, self.output_last.get(pane).map(|t| *t + OUTPUT_INTERVAL));
+        }
+        for job in &self.installs {
+            d = util::earliest(d, Some(job.deadline));
         }
         d
     }
@@ -852,6 +897,17 @@ impl Server {
         for id in ids {
             self.plugin_stop(id, After::Remove, "plugins turned off");
         }
+        let installs: Vec<InstallJob> = self.plugins.installs.drain(..).collect();
+        for job in installs {
+            kill_install_job(&job);
+            if let Some(ci) = self.client_idx(job.cid)
+                && matches!(self.clients[ci].waiting, Some(Wait::PluginInstall { job: j }) if j == job.id)
+            {
+                self.clients[ci].waiting = None;
+                self.command_failed(job.cid, "plugin install: plugins turned off");
+                self.run_queue(job.cid);
+            }
+        }
         self.plugins.inotify = None;
         self.plugins.watched.clear();
         self.plugins.rescan_at = None;
@@ -1213,6 +1269,9 @@ impl Server {
 
     /// SIGCHLD for a plugin process.
     pub fn plugins_reaped(&mut self, pid: u32, status: i32) {
+        if self.plugin_install_reaped(pid, status) {
+            return;
+        }
         let Some(i) = self.plugins.plugins.iter().position(|p| p.proc.as_ref().is_some_and(|pr| pr.pid == pid)) else { return };
         let id = self.plugins.plugins[i].id;
         // Messages written just before exiting still count.
@@ -1309,6 +1368,7 @@ impl Server {
         for id in stuck {
             self.plugin_run_timed_out(id);
         }
+        self.plugin_install_timers(now);
         self.plugins_flush_output(now);
         if now.duration_since(self.plugins.last_housekeeping) >= Duration::from_secs(10) {
             self.plugins.last_housekeeping = now;
@@ -1323,6 +1383,10 @@ impl Server {
     /// their own (running atexit handlers, saving state), then SIGTERM, then
     /// SIGKILL; the delay only applies to plugins that ignore `shutdown`.
     pub fn plugins_shutdown(&mut self) {
+        let installs: Vec<InstallJob> = self.plugins.installs.drain(..).collect();
+        for job in installs {
+            kill_install_job(&job);
+        }
         let ids: Vec<u32> = self.plugins.plugins.iter().filter(|p| p.proc.is_some()).map(|p| p.id).collect();
         let mut pids = Vec::new();
         for id in ids {
@@ -1366,7 +1430,8 @@ impl Server {
     // ----- IO --------------------------------------------------------------
 
     /// Descriptors to poll: (plugin id, kind, fd, events); kind 0 = watcher,
-    /// 1 = plugin stdout, 2 = plugin stdin (when output is pending).
+    /// 1 = plugin stdout, 2 = plugin stdin (when output is pending),
+    /// 3 = install stdout, 4 = install stderr.
     pub fn plugins_poll_fds(&self, out: &mut Vec<(u32, u8, RawFd, i16)>) {
         if !self.plugins.on {
             return;
@@ -1385,6 +1450,14 @@ impl Server {
                 out.push((p.id, 2, fd.as_raw_fd(), util::POLLOUT));
             }
         }
+        for job in &self.plugins.installs {
+            if let Some(fd) = &job.stdout {
+                out.push((job.id, 3, fd.as_raw_fd(), util::POLLIN));
+            }
+            if let Some(fd) = &job.stderr {
+                out.push((job.id, 4, fd.as_raw_fd(), util::POLLIN));
+            }
+        }
     }
 
     pub fn plugins_on_ready(&mut self, id: u32, kind: u8) {
@@ -1398,6 +1471,8 @@ impl Server {
                     flush_proc(pr);
                 }
             }
+            3 => self.plugin_install_read(id, false),
+            4 => self.plugin_install_read(id, true),
             _ => {}
         }
     }
@@ -1561,6 +1636,34 @@ impl Server {
                 }
                 _ => Err("annotate: params need an existing \"pane\" like \"%3\"".into()),
             },
+            "navigation" => (|| -> Result<Value, String> {
+                let items = params.get("items").and_then(Value::as_array).ok_or("navigation: params need an \"items\" list")?;
+                if items.len() > 16 {
+                    return Err("navigation: at most 16 items".into());
+                }
+                let mut navigation = Vec::new();
+                for item in items {
+                    let pane_text = json_str(item.get("pane"));
+                    let pane = pane_ref(&pane_text).ok_or_else(|| format!("navigation: invalid pane {:?}", pane_text))?;
+                    if !self.panes.contains_key(&pane) {
+                        continue;
+                    }
+                    let label = sanitize(&json_str(item.get("label")), 160);
+                    if label.is_empty() {
+                        return Err("navigation: every item needs a label".into());
+                    }
+                    if !navigation.iter().any(|n: &NavigationReg| n.pane == pane) {
+                        navigation.push(NavigationReg { pane, label });
+                    }
+                }
+                if let Some(i) = self.plugins.idx(id)
+                    && self.plugins.plugins[i].reg.navigation != navigation
+                {
+                    self.plugins.plugins[i].reg.navigation = navigation;
+                    self.redraw_all();
+                }
+                Ok(Value::Bool(true))
+            })(),
             "notify" => {
                 let msg = sanitize(&json_str(params.get("message")), 300);
                 let name = self.plugins.idx(id).map(|i| self.plugins.plugins[i].name.clone()).unwrap_or_default();
@@ -1976,6 +2079,9 @@ impl Server {
         let mut changed = false;
         for p in &mut self.plugins.plugins {
             changed |= p.reg.annotations.remove(&pane).is_some();
+            let before = p.reg.navigation.len();
+            p.reg.navigation.retain(|n| n.pane != pane);
+            changed |= p.reg.navigation.len() != before;
             p.reg.statuses.remove(&pane);
         }
         self.plugins.output_last.remove(&pane);
@@ -2125,7 +2231,7 @@ impl Server {
 
     pub fn plugin_cmd(&mut self, cid: u32, rest: &[String]) -> R {
         const USAGE: &str = "usage: plugin [list | show NAME | view [NAME] | new NAME [-l python|sh] | reload [NAME...] | logs NAME [-n LINES] | \
-             trace NAME [-n LINES] | enable NAME | disable NAME | install PATH [-f] | remove NAME | emit EVENT [-t PANE] [KEY=VALUE...] | dir | guide]";
+             trace NAME [-n LINES] | enable NAME | disable NAME | install PATH|URL [-n NAME] [-f] | remove NAME | emit EVENT [-t PANE] [KEY=VALUE...] | dir | guide]";
         let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
         let args: Vec<String> = rest.iter().skip(1).cloned().collect();
         let argv: Vec<String> = std::iter::once("plugin".to_string()).chain(std::iter::once(sub.to_string())).chain(args.iter().cloned()).collect();
@@ -2371,6 +2477,9 @@ impl Server {
         for (pane, t) in &p.reg.annotations {
             l.push(format!("annotate  %{}: {}", pane, t));
         }
+        for n in &p.reg.navigation {
+            l.push(format!("navigate  %{}: {}", n.pane, n.label));
+        }
         if !p.reg.statuses.is_empty() {
             let mut v: Vec<String> = p.reg.statuses.iter().map(|s| format!("%{}", s)).collect();
             v.sort();
@@ -2426,22 +2535,55 @@ impl Server {
     }
 
     fn plugin_install(&mut self, cid: u32, args: &[String]) -> R {
-        let a = Args::parse_anywhere(args, "f").map_err(|e| format!("plugin install: {}", e))?;
-        let src = a.pos.first().ok_or("usage: plugin install PATH [-f]")?;
+        let a = Args::parse_anywhere(args, "fn:").map_err(|e| format!("plugin install: {}", e))?;
+        let src = a.pos.first().ok_or("usage: plugin install PATH|URL [-n NAME] [-f]")?;
+        if a.pos.len() > 1 {
+            return Err("usage: plugin install PATH|URL [-n NAME] [-f]".into());
+        }
+        let name_override = a.get('n').map(str::to_string);
+        if let Some(ov) = &name_override {
+            validate_override_name(ov)?;
+        }
+        if is_http_url(src) {
+            return self.plugin_install_url(cid, src, name_override, a.has('f'));
+        }
         let mut src = PathBuf::from(util::expand_home(src));
         if src.is_relative() {
             let base = self.client_idx(cid).map(|ci| self.clients[ci].cwd.clone()).filter(|c| !c.is_empty()).unwrap_or_else(util::home);
             src = Path::new(&base).join(src);
         }
         let meta = std::fs::metadata(&src).map_err(|e| format!("{}: {}", src.display(), e))?;
-        let fname = src.file_name().map(|f| f.to_string_lossy().into_owned()).ok_or("plugin install: bad path")?;
-        if ignored(&fname) {
-            return Err(format!("{} does not look like a plugin (hidden, backup or documentation file)", fname));
-        }
-        let name = if meta.is_dir() { fname.clone() } else { stem_of(&fname).to_string() };
-        if !valid_name(&name) {
-            return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", name));
-        }
+        let src_fname = src.file_name().map(|f| f.to_string_lossy().into_owned()).ok_or("plugin install: bad path")?;
+        let (fname, name) = if let Some(ov) = name_override {
+            if meta.is_dir() {
+                if !valid_name(&ov) {
+                    return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", ov));
+                }
+                (ov.clone(), ov)
+            } else {
+                let fname = match (ext_of(&ov), ext_of(&src_fname)) {
+                    (None, Some(ext)) if !ignored(&src_fname) => format!("{}.{}", ov, ext),
+                    _ => ov,
+                };
+                if ignored(&fname) {
+                    return Err(format!("{} does not look like a plugin (hidden, backup or documentation file)", fname));
+                }
+                let name = stem_of(&fname).to_string();
+                if !valid_name(&name) {
+                    return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", name));
+                }
+                (fname, name)
+            }
+        } else {
+            if ignored(&src_fname) {
+                return Err(format!("{} does not look like a plugin (hidden, backup or documentation file)", src_fname));
+            }
+            let name = if meta.is_dir() { src_fname.clone() } else { stem_of(&src_fname).to_string() };
+            if !valid_name(&name) {
+                return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", name));
+            }
+            (src_fname, name)
+        };
         let dest = self.plugins.dir.join(&fname);
         if !util::same_file(&src, &dest) {
             if let Some(i) = self.plugins.find(&name) {
@@ -2462,6 +2604,196 @@ impl Server {
         let id = self.plugins.plugins[i].id;
         self.output(cid, "plugin", vec![format!("installed {} as {}", src.display(), dest.display())]);
         self.plugin_wait_load(cid, vec![id])
+    }
+
+    fn plugin_install_url(&mut self, cid: u32, orig_url: &str, name_override: Option<String>, force: bool) -> R {
+        if orig_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("plugin install: URL must not contain spaces or control characters".into());
+        }
+        let fetch_url = normalize_plugin_url(orig_url);
+        let precheck_known = name_override.is_some() || url_filename(&fetch_url).as_deref().is_some_and(has_known_ext);
+        if !force
+            && precheck_known
+            && let Ok((_, pre_name)) = resolve_url_filename(name_override.as_deref(), &fetch_url, "")
+            && let Some(i) = self.plugins.find(&pre_name)
+        {
+            return Err(format!("plugin {} is already installed ({}); add -f to replace it", pre_name, self.plugins.plugins[i].path.display()));
+        }
+        let downloads = self.plugins.log_dir.join("downloads");
+        std::fs::create_dir_all(&downloads).map_err(|e| format!("{}: {}", downloads.display(), e))?;
+        let job_id = self.plugins.next_install_id;
+        self.plugins.next_install_id += 1;
+        let tmp_path = downloads.join(format!("install-{}-{}.tmp", job_id, std::process::id()));
+        let (pid, stdout, stderr) = spawn_url_fetch(&fetch_url, &tmp_path)?;
+        self.plugins.installs.push(InstallJob {
+            id: job_id,
+            cid,
+            pid,
+            orig_url: orig_url.to_string(),
+            fetch_url,
+            name_override,
+            force,
+            tmp_path,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            outbuf: Vec::new(),
+            errbuf: Vec::new(),
+            exit_status: None,
+            deadline: Instant::now() + INSTALL_TIMEOUT,
+        });
+        if let Some(ci) = self.client_idx(cid) {
+            self.clients[ci].waiting = Some(Wait::PluginInstall { job: job_id });
+            return Ok(Flow::Wait);
+        }
+        Ok(Flow::Next)
+    }
+
+    fn plugin_install_read(&mut self, job_id: u32, is_stderr: bool) {
+        let Some(pos) = self.plugins.installs.iter().position(|j| j.id == job_id) else { return };
+        let ready = {
+            let job = &mut self.plugins.installs[pos];
+            if is_stderr {
+                drain_fd(&mut job.stderr, &mut job.errbuf, INSTALL_ERR_MAX);
+            } else {
+                drain_fd(&mut job.stdout, &mut job.outbuf, INSTALL_OUT_MAX);
+            }
+            if job.stdout.is_none() && job.stderr.is_none() && job.exit_status.is_none() {
+                let mut st = 0;
+                // SAFETY: waitpid on our own unreaped child.
+                let r = unsafe { libc::waitpid(job.pid as i32, &mut st, libc::WNOHANG) };
+                if r > 0 {
+                    job.exit_status = Some(pty::exit_code(st));
+                } else if r < 0 {
+                    job.exit_status = Some(1);
+                }
+            }
+            job.stdout.is_none() && job.stderr.is_none() && job.exit_status.is_some()
+        };
+        if ready {
+            self.plugin_install_finish(job_id);
+        }
+    }
+
+    fn plugin_install_reaped(&mut self, pid: u32, status: i32) -> bool {
+        let Some(pos) = self.plugins.installs.iter().position(|j| j.pid == pid) else { return false };
+        let job_id = self.plugins.installs[pos].id;
+        let ready = {
+            let job = &mut self.plugins.installs[pos];
+            job.exit_status = Some(pty::exit_code(status));
+            drain_fd(&mut job.stdout, &mut job.outbuf, INSTALL_OUT_MAX);
+            drain_fd(&mut job.stderr, &mut job.errbuf, INSTALL_ERR_MAX);
+            job.stdout.is_none() && job.stderr.is_none()
+        };
+        if ready {
+            self.plugin_install_finish(job_id);
+        }
+        true
+    }
+
+    fn plugin_install_timers(&mut self, now: Instant) {
+        let mut drop_ids = Vec::new();
+        for job in &self.plugins.installs {
+            if now >= job.deadline || self.client_idx(job.cid).is_none() {
+                drop_ids.push(job.id);
+            }
+        }
+        for job_id in drop_ids {
+            let Some(pos) = self.plugins.installs.iter().position(|j| j.id == job_id) else { continue };
+            let job = self.plugins.installs.remove(pos);
+            kill_install_job(&job);
+            if let Some(ci) = self.client_idx(job.cid)
+                && matches!(self.clients[ci].waiting, Some(Wait::PluginInstall { job: j }) if j == job.id)
+            {
+                self.clients[ci].waiting = None;
+                self.command_failed(job.cid, "plugin install: download timed out");
+                self.run_queue(job.cid);
+            }
+        }
+    }
+
+    fn plugin_install_finish(&mut self, job_id: u32) {
+        let Some(pos) = self.plugins.installs.iter().position(|j| j.id == job_id) else { return };
+        let job = self.plugins.installs.remove(pos);
+        let Some(ci) = self.client_idx(job.cid) else {
+            let _ = std::fs::remove_file(&job.tmp_path);
+            return;
+        };
+        if !matches!(self.clients[ci].waiting, Some(Wait::PluginInstall { job: j }) if j == job.id) {
+            let _ = std::fs::remove_file(&job.tmp_path);
+            return;
+        }
+        self.clients[ci].waiting = None;
+        let res = self.complete_url_install(&job);
+        let _ = std::fs::remove_file(&job.tmp_path);
+        match res {
+            Ok((id, dest)) => {
+                self.output(job.cid, "plugin", vec![format!("installed {} as {}", job.orig_url, dest.display())]);
+                let _ = self.plugin_wait_load(job.cid, vec![id]);
+            }
+            Err(e) => {
+                self.command_failed(job.cid, &e);
+                self.run_queue(job.cid);
+            }
+        }
+    }
+
+    fn complete_url_install(&mut self, job: &InstallJob) -> Result<(u32, PathBuf), String> {
+        let code = job.exit_status.unwrap_or(1);
+        if code != 0 {
+            let detail = sanitize(String::from_utf8_lossy(&job.errbuf).trim(), 300);
+            return Err(if detail.is_empty() {
+                format!("plugin install: download failed (exit status {})", code)
+            } else {
+                format!("plugin install: download failed: {}", detail)
+            });
+        }
+        let meta = std::fs::metadata(&job.tmp_path).map_err(|e| format!("plugin install: download failed: {}", e))?;
+        if meta.len() == 0 {
+            return Err("plugin install: downloaded file is empty".into());
+        }
+        if meta.len() > MAX_INSTALL_BYTES {
+            return Err(format!("plugin install: downloaded file exceeds {} MB limit", MAX_INSTALL_BYTES >> 20));
+        }
+        let mut head = [0u8; 512];
+        let n = std::fs::File::open(&job.tmp_path).and_then(|mut f| f.read(&mut head)).map_err(|e| format!("plugin install: {}", e))?;
+        let head = &head[..n];
+        if looks_like_html(head) {
+            return Err("plugin install: URL returned HTML instead of a raw plugin file (pass a raw file URL)".into());
+        }
+        let effective_url = String::from_utf8_lossy(&job.outbuf).trim().to_string();
+        let (fname, name) = resolve_url_filename(job.name_override.as_deref(), &job.fetch_url, &effective_url)?;
+        let has_shebang = head.starts_with(b"#!");
+        if !has_shebang && !has_known_ext(&fname) {
+            return Err(format!(
+                "plugin install: cannot tell how to run {:?} (no #! line and no known extension; pass -n NAME.py to set its extension)",
+                fname
+            ));
+        }
+        if let Some(i) = self.plugins.find(&name) {
+            if !job.force {
+                return Err(format!("plugin {} is already installed ({}); add -f to replace it", name, self.plugins.plugins[i].path.display()));
+            }
+            let old = self.plugins.plugins[i].path.clone();
+            self.plugin_trash(&old)?;
+        }
+        let dest = self.plugins.dir.join(&fname);
+        let stage = self.plugins.dir.join(format!(".install-{}-{}.tmp", job.id, std::process::id()));
+        if let Err(e) = std::fs::copy(&job.tmp_path, &stage) {
+            let _ = std::fs::remove_file(&stage);
+            return Err(format!("plugin install: {}", e));
+        }
+        let mode = if has_shebang { 0o755 } else { 0o644 };
+        if let Err(e) = std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&stage);
+            return Err(format!("plugin install: {}", e));
+        }
+        if let Err(e) = std::fs::rename(&stage, &dest) {
+            let _ = std::fs::remove_file(&stage);
+            return Err(format!("plugin install: {}", e));
+        }
+        self.plugins_rescan();
+        let i = self.plugin_named(&name)?;
+        Ok((self.plugins.plugins[i].id, dest))
     }
 
     /// Move a plugin's file or directory out of the plugin directory.
@@ -2870,6 +3202,244 @@ fn log_tone(l: &str) -> Tone {
     }
 }
 
+fn has_known_ext(fname: &str) -> bool {
+    ext_of(fname).and_then(|e| interpreter(&e.to_ascii_lowercase())).is_some()
+}
+
+fn is_http_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else { return false };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && !rest.is_empty()
+}
+
+/// Turn a GitHub `/blob/` file URL into its `raw.githubusercontent.com` URL.
+/// All other HTTP(S) URLs are fetched verbatim.
+fn normalize_plugin_url(url: &str) -> String {
+    let Some((scheme, after_scheme)) = url.split_once("://") else { return url.to_string() };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return url.to_string();
+    }
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let Some((host, path)) = no_query.split_once('/') else { return url.to_string() };
+    if !(host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")) {
+        return url.to_string();
+    }
+    let mut parts = path.splitn(4, '/');
+    let (Some(owner), Some(repo), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return url.to_string();
+    };
+    if !owner.is_empty() && !repo.is_empty() && kind == "blob" && rest.contains('/') && !rest.ends_with('/') {
+        return format!("https://raw.githubusercontent.com/{}/{}/{}", owner, repo, rest);
+    }
+    url.to_string()
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn url_filename(url: &str) -> Option<String> {
+    let (_, after_scheme) = url.split_once("://")?;
+    let no_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let (_, path) = no_query.split_once('/')?;
+    let seg = path.rsplit('/').next()?;
+    if seg.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(seg)?;
+    if decoded.is_empty() || decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\') || decoded.chars().any(char::is_control) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn validate_override_name(ov: &str) -> Result<(), String> {
+    if ov.is_empty() || ov == "." || ov == ".." || ov.contains('/') || ov.contains('\\') || ov.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", ov));
+    }
+    if ignored(ov) {
+        return Err(format!("{} does not look like a plugin (hidden, backup or documentation file)", ov));
+    }
+    let stem = stem_of(ov);
+    if !valid_name(stem) {
+        return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", stem));
+    }
+    Ok(())
+}
+
+fn resolve_url_filename(override_name: Option<&str>, fetch_url: &str, effective_url: &str) -> Result<(String, String), String> {
+    let f1 = url_filename(fetch_url);
+    let f2 = (!effective_url.is_empty()).then(|| url_filename(effective_url)).flatten();
+    let usable = |f: &str| !ignored(f) && valid_name(stem_of(f));
+    let url_f = match (&f1, &f2) {
+        (_, Some(b)) if usable(b) && (has_known_ext(b) || f1.as_deref().is_none_or(|a| !usable(a) || !has_known_ext(a))) => Some(b.clone()),
+        (Some(a), _) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+    let fname = if let Some(ov) = override_name {
+        validate_override_name(ov)?;
+        match (ext_of(ov), url_f.as_deref().filter(|f| !ignored(f)).and_then(ext_of)) {
+            (None, Some(ext)) => format!("{}.{}", ov, ext),
+            _ => ov.to_string(),
+        }
+    } else {
+        url_f.ok_or_else(|| "plugin install: cannot infer filename from URL (pass -n NAME, e.g. -n myplug.py)".to_string())?
+    };
+    if ignored(&fname) {
+        return Err(format!("{} does not look like a plugin (hidden, backup or documentation file); pass -n NAME to override", fname));
+    }
+    let name = stem_of(&fname).to_string();
+    if !valid_name(&name) {
+        return Err(format!("invalid plugin name {:?}: use letters, digits, '-' and '_'", name));
+    }
+    Ok((fname, name))
+}
+
+fn looks_like_html(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &bytes[i..]).unwrap_or(&[]);
+    let prefix: Vec<u8> = trimmed.iter().take(15).map(|b| b.to_ascii_lowercase()).collect();
+    prefix.starts_with(b"<!doctype html") || prefix.starts_with(b"<html")
+}
+
+fn drain_fd(slot: &mut Option<OwnedFd>, buf: &mut Vec<u8>, cap: usize) {
+    let Some(fd) = slot.as_ref() else { return };
+    let mut tmp = [0u8; 4096];
+    let mut eof = false;
+    loop {
+        match rustix::io::read(fd, &mut tmp) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&tmp[..n.min(room)]);
+                }
+            }
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    if eof {
+        *slot = None;
+    }
+}
+
+fn kill_install_job(job: &InstallJob) {
+    if job.exit_status.is_none() {
+        // SAFETY: signalling the downloader's own unreaped process group.
+        unsafe {
+            libc::kill(-(job.pid as i32), libc::SIGKILL);
+            libc::waitpid(job.pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+        }
+    }
+    let _ = std::fs::remove_file(&job.tmp_path);
+}
+
+fn spawn_with_pipes(cmd: &mut std::process::Command) -> Result<(u32, OwnedFd, OwnedFd), std::io::Error> {
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
+    let server = std::process::id();
+    // SAFETY: prctl, getppid and _exit are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() as u32 != server {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(std::io::Error::other("no pipes"));
+    };
+    let (stdout, stderr): (OwnedFd, OwnedFd) = (stdout.into(), stderr.into());
+    let _ = util::set_nonblocking(stdout.as_raw_fd(), true);
+    let _ = util::set_nonblocking(stderr.as_raw_fd(), true);
+    drop(child);
+    Ok((pid, stdout, stderr))
+}
+
+fn spawn_url_fetch(url: &str, tmp_path: &Path) -> Result<(u32, OwnedFd, OwnedFd), String> {
+    let cap = MAX_INSTALL_BYTES.to_string();
+    let mut curl = std::process::Command::new("curl");
+    curl.args([
+        "-fsSL",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "30",
+        "--max-filesize",
+        &cap,
+        "-o",
+    ])
+    .arg(tmp_path)
+    .args(["-w", "%{url_effective}", "--", url]);
+    match spawn_with_pipes(&mut curl) {
+        Ok(p) => return Ok(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("plugin install: cannot run curl: {}", e)),
+    }
+    const PY_FETCH: &str = r#"import sys, urllib.error, urllib.request
+url, dst, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith(('http://', 'https://')):
+            raise urllib.error.URLError('refusing non-HTTP redirect')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = urllib.request.build_opener(SafeRedirect())
+req = urllib.request.Request(url, headers={'User-Agent': 'amux-plugin-install'})
+with opener.open(req, timeout=30) as r, open(dst, 'wb') as out:
+    total = 0
+    while True:
+        chunk = r.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise ValueError('downloaded file exceeds size limit')
+        out.write(chunk)
+    sys.stdout.write(r.geturl())
+"#;
+    let mut py = std::process::Command::new("python3");
+    py.args(["-c", PY_FETCH, url]).arg(tmp_path).arg(&cap);
+    match spawn_with_pipes(&mut py) {
+        Ok(p) => Ok(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("plugin install: requires curl or python3 to download HTTP(S) URLs".into()),
+        Err(e) => Err(format!("plugin install: cannot run python3: {}", e)),
+    }
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)?.flatten() {
@@ -3008,5 +3578,40 @@ mod tests {
         assert_eq!(emit_value("3"), json!(3));
         assert_eq!(emit_value("true"), json!(true));
         assert_eq!(emit_value("waiting"), json!("waiting"));
+    }
+
+    #[test]
+    fn parses_and_normalizes_plugin_urls() {
+        assert!(is_http_url("https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/recent-panes.py"));
+        assert!(is_http_url("HTTP://127.0.0.1:8080/a.py"));
+        assert!(!is_http_url("/tmp/a.py") && !is_http_url("file:///tmp/a.py") && !is_http_url("https://"));
+
+        assert_eq!(
+            normalize_plugin_url("https://github.com/moomou/amux/blob/main/examples/plugins/recent-panes.py?plain=1#L1"),
+            "https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/recent-panes.py"
+        );
+        assert_eq!(
+            normalize_plugin_url("https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/stuck.py"),
+            "https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/stuck.py"
+        );
+        assert_eq!(normalize_plugin_url("http://127.0.0.1:8080/a/b/blob/main/x.py"), "http://127.0.0.1:8080/a/b/blob/main/x.py");
+
+        assert_eq!(
+            resolve_url_filename(None, "https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/recent-panes.py?v=1#top", ""),
+            Ok(("recent-panes.py".into(), "recent-panes".into()))
+        );
+        assert_eq!(
+            resolve_url_filename(None, "https://short.example/r", "https://raw.githubusercontent.com/moomou/amux/main/examples/plugins/stuck.py"),
+            Ok(("stuck.py".into(), "stuck".into()))
+        );
+        assert_eq!(resolve_url_filename(Some("custom"), "https://example.com/recent-panes.py", ""), Ok(("custom.py".into(), "custom".into())));
+        assert_eq!(resolve_url_filename(Some("custom.py"), "https://example.com/raw/abc123", ""), Ok(("custom.py".into(), "custom".into())));
+        assert!(resolve_url_filename(None, "https://example.com/", "").is_err());
+        assert!(resolve_url_filename(None, "https://example.com/..%2Fevil.py", "").is_err());
+        assert!(resolve_url_filename(None, "https://example.com/notes.txt", "").is_err());
+        assert!(validate_override_name("../bad.py").is_err());
+        assert!(looks_like_html(b"\xef\xbb\xbf  \n<!DOCTYPE html><html>"));
+        assert!(looks_like_html(b"<html><body>404</body></html>"));
+        assert!(!looks_like_html(b"#!/usr/bin/env python3\nimport amux_plugin as amux\n"));
     }
 }

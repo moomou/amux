@@ -774,8 +774,8 @@ impl Server {
         }
         if t.contains(':') || t.contains('.') || t.starts_with('%') || t.starts_with('@') {
             let (s, w, p) = self.target_pane(cid, Some(t))?;
-            self.select_window(s, w);
             self.select_pane(p);
+            self.select_window(s, w);
             Ok(s)
         } else {
             self.find_session(cid, t)
@@ -850,6 +850,9 @@ impl Server {
             && let Some(pp) = self.panes.get_mut(&p)
         {
             pp.agent.seen();
+        }
+        if let Some(p) = self.active_pane(sid) {
+            self.emit_pane_selected(p);
         }
     }
 
@@ -1587,8 +1590,8 @@ impl Server {
                 self.windows.get_mut(&wd).unwrap().layout.split(dst, src, horiz, size, a.has('b'), sx, sy)?;
                 self.windows.get_mut(&wd).unwrap().layout.fit(sx, sy);
                 if !a.has('d') {
-                    self.select_window(sid, wd);
                     self.select_pane(src);
+                    self.select_window(sid, wd);
                 }
                 self.resize_window_panes(wd);
                 self.sessions.retain(|s| !s.windows.is_empty());
@@ -2208,17 +2211,23 @@ impl Server {
                     self.output(cid, "clients", lines);
                     return Ok(Flow::Next);
                 }
-                let a = args!("GNrswZF:f:K:O:t:");
+                let a = args!("GNI:rswZF:f:K:O:t:");
                 let prefer = self.caller_pane_here(cid).and_then(|p| self.window_of_pane(p)).and_then(|w| self.session_of_window(w));
                 let tcid = self.target_attached_client(cid, prefer).ok_or("choose-tree needs an attached client")?;
                 let (cur_s, cur_w, _) = self.current(tcid);
                 let expanded: std::collections::HashSet<u32> =
                     if a.has('w') || !a.has('s') { self.sessions.iter().map(|s| s.id).collect() } else { std::collections::HashSet::new() };
                 let items = render::tree_items(self, cur_s, &expanded);
-                let sel = items
-                    .iter()
-                    .position(|it| if expanded.is_empty() { Some(it.session) == cur_s } else { it.window == cur_w && cur_w.is_some() })
-                    .or_else(|| items.iter().position(|it| Some(it.session) == cur_s))
+                let sel = a
+                    .get('I')
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|i| *i < items.len())
+                    .or_else(|| {
+                        items.iter().position(|it| {
+                            it.pane.is_none() && if expanded.is_empty() { Some(it.session) == cur_s } else { it.window == cur_w && cur_w.is_some() }
+                        })
+                    })
+                    .or_else(|| items.iter().position(|it| it.pane.is_none() && Some(it.session) == cur_s))
                     .unwrap_or(0);
                 if let Some(i) = self.client_idx(tcid) {
                     self.clients[i].overlay = Some(Overlay::Tree { sel, expanded, preview: !a.has('N') });
@@ -2296,10 +2305,10 @@ impl Server {
                             .unwrap_or(false)
                     });
                     if self.window_name(w).to_lowercase().contains(&needle) || pane_hit.is_some() {
-                        self.select_window(sid, w);
                         if let Some(p) = pane_hit {
                             self.select_pane(p);
                         }
+                        self.select_window(sid, w);
                         return Ok(Flow::Next);
                     }
                 }

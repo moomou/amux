@@ -627,6 +627,7 @@ impl Server {
                     preview = !preview;
                 } else if matches!(k.code, Code::Right | Code::Tab) || k == Key::ch('l') || k == Key::ch(' ') {
                     if let Some(it) = items.get(sel)
+                        && it.pane.is_none()
                         && it.window.is_none()
                         && (matches!(k.code, Code::Right) || k == Key::ch('l') || !expanded.remove(&it.session))
                     {
@@ -634,6 +635,10 @@ impl Server {
                     }
                 } else if matches!(k.code, Code::Left) || k == Key::ch('h') {
                     if let Some(it) = items.get(sel).cloned() {
+                        if it.pane.is_some() {
+                            self.clients[i].overlay = Some(Overlay::Tree { sel, expanded, preview });
+                            return;
+                        }
                         expanded.remove(&it.session);
                         if it.window.is_some() {
                             let next = super::render::tree_items(self, cur_s, &expanded);
@@ -655,9 +660,10 @@ impl Server {
                     return;
                 } else if k == Key::ch('x') {
                     if let Some(it) = items.get(sel).cloned() {
-                        let cmd = match it.window {
-                            Some(w) => vec!["kill-window".into(), "-t".into(), format!("@{}", w)],
-                            None => vec!["kill-session".into(), "-t".into(), format!("${}", it.session)],
+                        let cmd = match (it.pane, it.window) {
+                            (Some(p), _) => vec!["kill-pane".into(), "-t".into(), format!("%{}", p)],
+                            (None, Some(w)) => vec!["kill-window".into(), "-t".into(), format!("@{}", w)],
+                            (None, None) => vec!["kill-session".into(), "-t".into(), format!("${}", it.session)],
                         };
                         self.run_binding(cid, vec![cmd]);
                     }
@@ -692,6 +698,10 @@ impl Server {
     }
 
     fn choose_item(&mut self, cid: u32, it: &TreeItem) {
+        if let Some(p) = it.pane {
+            self.jump_to_pane(cid, p);
+            return;
+        }
         let mut cmds = vec![vec!["switch-client".into(), "-t".into(), format!("${}", it.session)]];
         if let Some(w) = it.window {
             cmds.push(vec!["select-window".into(), "-t".into(), format!("@{}", w)]);
@@ -703,8 +713,8 @@ impl Server {
     pub fn jump_to_pane(&mut self, cid: u32, pid: u32) {
         let Some(wid) = self.window_of_pane(pid) else { return };
         let Some(sid) = self.session_of_window(wid) else { return };
-        self.select_window(sid, wid);
         self.select_pane(pid);
+        self.select_window(sid, wid);
         self.attach(cid, sid);
     }
 
@@ -723,6 +733,9 @@ impl Server {
         }
         self.mark_dirty();
         self.redraw_session(sid);
+        if let Some(pid) = self.windows.get(&wid).map(|w| w.active) {
+            self.emit_pane_selected(pid);
+        }
     }
 
     pub fn select_pane(&mut self, pid: u32) {
@@ -742,6 +755,7 @@ impl Server {
         self.resize_window_panes(wid);
         self.mark_dirty();
         self.redraw_all();
+        self.emit_pane_selected(pid);
     }
 
     // ----- mouse ---------------------------------------------------
