@@ -897,7 +897,7 @@ impl Server {
         for id in ids {
             self.plugin_stop(id, After::Remove, "plugins turned off");
         }
-        let installs: Vec<InstallJob> = self.plugins.installs.drain(..).collect();
+        let installs = std::mem::take(&mut self.plugins.installs);
         for job in installs {
             kill_install_job(&job);
             if let Some(ci) = self.client_idx(job.cid)
@@ -1383,7 +1383,7 @@ impl Server {
     /// their own (running atexit handlers, saving state), then SIGTERM, then
     /// SIGKILL; the delay only applies to plugins that ignore `shutdown`.
     pub fn plugins_shutdown(&mut self) {
-        let installs: Vec<InstallJob> = self.plugins.installs.drain(..).collect();
+        let installs = std::mem::take(&mut self.plugins.installs);
         for job in installs {
             kill_install_job(&job);
         }
